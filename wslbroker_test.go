@@ -127,7 +127,7 @@ func TestWSLBrokerAcquiresAToken(t *testing.T) {
 	}
 	p := providerWithProxy(f, "linux")
 
-	token, err := p.acquireWSLBroker(context.Background(), "https://help.kusto.windows.net/.default")
+	token, err := p.acquireWSLBroker(context.Background(), "https://help.kusto.windows.net/.default", false)
 	if err != nil {
 		t.Fatalf("acquiring: %v", err)
 	}
@@ -154,7 +154,7 @@ func TestWSLBrokerSendsTheShapeTheBrokerAccepts(t *testing.T) {
 		},
 	}
 	p := providerWithProxy(f, "linux")
-	if _, err := p.acquireWSLBroker(context.Background(), "scope/.default"); err != nil {
+	if _, err := p.acquireWSLBroker(context.Background(), "scope/.default", false); err != nil {
 		t.Fatalf("acquiring: %v", err)
 	}
 
@@ -207,7 +207,7 @@ func TestWSLBrokerRoundTripsUnmodelledAccountFields(t *testing.T) {
 		},
 	}
 	p := providerWithProxy(f, "linux")
-	if _, err := p.acquireWSLBroker(context.Background(), "s"); err != nil {
+	if _, err := p.acquireWSLBroker(context.Background(), "s", false); err != nil {
 		t.Fatalf("acquiring: %v", err)
 	}
 	for _, call := range f.calls {
@@ -254,7 +254,7 @@ func TestMissingWslinfoIsItsOwnCodeAndNamesPATH(t *testing.T) {
 	f := &fakeProxy{proxyPath: "/p.exe", noWslinfo: true}
 	p := providerWithProxy(f, "linux")
 
-	_, err := p.acquireWSLBroker(context.Background(), "s")
+	_, err := p.acquireWSLBroker(context.Background(), "s", false)
 	var authErr *AuthError
 	if !errors.As(err, &authErr) {
 		t.Fatalf("want *AuthError, got %T", err)
@@ -412,7 +412,7 @@ func TestWSLBrokerSurfacesABrokerRefusal(t *testing.T) {
 		},
 	}
 	p := providerWithProxy(f, "linux")
-	_, err := p.acquireWSLBroker(context.Background(), "s")
+	_, err := p.acquireWSLBroker(context.Background(), "s", false)
 	var authErr *AuthError
 	if !errors.As(err, &authErr) {
 		t.Fatalf("want *AuthError, got %T", err)
@@ -444,7 +444,7 @@ func TestBrokerPolicyRoutesByPlatform(t *testing.T) {
 			wamCalled = true
 			return cachedToken{AccessToken: "t", ExpiresAt: time.Now().Add(time.Hour), Source: "wam"}, nil
 		}
-		p.wsl = func(context.Context, string) (cachedToken, error) {
+		p.wsl = func(context.Context, string, bool) (cachedToken, error) {
 			wslCalled = true
 			return cachedToken{AccessToken: "t", ExpiresAt: time.Now().Add(time.Hour), Source: sourceWSLBroker}, nil
 		}
@@ -557,7 +557,7 @@ func TestWSLBrokerAgainstTheRealProxy(t *testing.T) {
 	p.defaults()
 	p.goos = "linux"
 
-	token, err := p.acquireWSLBroker(context.Background(), scope)
+	token, err := p.acquireWSLBroker(context.Background(), scope, false)
 	if err != nil {
 		t.Fatalf("acquiring %s through the Windows broker: %v", scope, err)
 	}
@@ -679,7 +679,7 @@ func TestWSLBrokerRetriesOnlyMachineryFailures(t *testing.T) {
 			lookPath: func(n string) (string, error) { return "/bin/" + n, nil },
 			run:      func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("unused") },
 		}
-		p.wsl = func(context.Context, string) (cachedToken, error) {
+		p.wsl = func(context.Context, string, bool) (cachedToken, error) {
 			calls++
 			if calls <= len(errs) {
 				return cachedToken{}, errs[calls-1]
@@ -742,4 +742,73 @@ func TestWSLBrokerRetriesOnlyMachineryFailures(t *testing.T) {
 			t.Fatal("a refusal reads as transient")
 		}
 	})
+}
+
+// A FORCED REFRESH MUST REACH THE WINDOWS BROKER AS ONE.
+//
+// The broker keeps returning its cached access token until about five minutes
+// before it expires. Skipping msauth's own cache (request.ForceRefresh) and then
+// asking the broker the same silent question gets that same aging token back:
+// measured 2026-12-31, a token with 2750 s left came back unchanged for a plain
+// re-ask, for authParameters forceRefresh (bool or string), for claims, and for
+// extraParameters. Only a claims request in decodedClaims made it mint (the
+// broker keys its cache on the claims, so a constant claim is cached too). The
+// claim sent is the standard "token issued after T" challenge, nbf essential with
+// T = now: every forced ask carries a claim the cached token cannot satisfy.
+// A plain ask must carry no claims at all, or every call would mint.
+func TestWSLBrokerForcedRefreshDemandsATokenIssuedNow(t *testing.T) {
+	now := time.Unix(1798755000, 0)
+	for _, force := range []bool{false, true} {
+		f := &fakeProxy{
+			proxyPath: "/p.exe",
+			replies: map[string]string{
+				"getAccounts":          accountsJSON(accountJSON("user@example.com", testTenant)),
+				"acquireTokenSilently": tokenJSON("a.b.c", now.Add(time.Hour).UnixMilli()),
+			},
+		}
+		p := providerWithProxy(f, "linux")
+		p.now = func() time.Time { return now }
+		if _, err := p.Acquire(context.Background(), TokenRequest{Scope: "scope/.default", Policy: PolicyWAMOnly, ForceRefresh: force}); err != nil {
+			t.Fatalf("force=%v: acquiring: %v", force, err)
+		}
+		var params map[string]any
+		for _, call := range f.calls {
+			if call.method == "acquireTokenSilently" {
+				params, _ = call.request["authParameters"].(map[string]any)
+			}
+		}
+		if params == nil {
+			t.Fatalf("force=%v: no acquireTokenSilently call with authParameters", force)
+		}
+		raw, has := params["decodedClaims"]
+		if !force {
+			if has {
+				t.Errorf("a plain ask carries decodedClaims %v: every call would mint", raw)
+			}
+			continue
+		}
+		text, ok := raw.(string)
+		if !ok {
+			t.Fatalf("forced ask: decodedClaims = %#v, want a JSON string", raw)
+		}
+		var claims struct {
+			AccessToken struct {
+				NBF struct {
+					Essential bool   `json:"essential"`
+					Value     string `json:"value"`
+				} `json:"nbf"`
+			} `json:"access_token"`
+		}
+		if err := json.Unmarshal([]byte(text), &claims); err != nil {
+			t.Fatalf("forced ask: decodedClaims %q is not JSON: %v", text, err)
+		}
+		if !claims.AccessToken.NBF.Essential || claims.AccessToken.NBF.Value != "1798755000" {
+			t.Errorf("forced ask: decodedClaims %q, want access_token.nbf essential with value 1798755000 (now)", text)
+		}
+		for _, key := range []string{"forceRefresh", "claims"} {
+			if _, bad := params[key]; bad {
+				t.Errorf("forced ask carries %q, which the broker ignores (measured)", key)
+			}
+		}
+	}
 }
