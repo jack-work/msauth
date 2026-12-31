@@ -102,8 +102,9 @@ type Provider struct {
 	// wsl reaches the WINDOWS broker from inside a WSL distro. See
 	// wslbroker.go: a broker is a platform concept, not a Windows one, so
 	// PolicyWAMFirst and PolicyWAMOnly are satisfied by WAM on Windows and by
-	// this bridge under WSL.
-	wsl acquireFunc
+	// this bridge under WSL. force asks the broker for a token issued now
+	// rather than its cached one (see acquireWSLBroker).
+	wsl func(ctx context.Context, scope string, force bool) (cachedToken, error)
 	// sleep waits between broker tries and reports false when ctx ended first.
 	sleep func(ctx context.Context, d time.Duration) bool
 	// wslEnv is the filesystem/process seam wslbroker.go uses. Zero value means
@@ -177,7 +178,7 @@ func (p *Provider) Acquire(ctx context.Context, request TokenRequest) (TokenResu
 			// between tries, never past ctx); a refusal is never retried. Every
 			// failed try is an Attempt, so the retries show in the error.
 			for try := 1; ; try++ {
-				token, acquireErr := p.wsl(ctx, scope)
+				token, acquireErr := p.wsl(ctx, scope, request.ForceRefresh)
 				if acquireErr == nil {
 					return p.finish(resolved.namespace, scope, token, attempts)
 				}
