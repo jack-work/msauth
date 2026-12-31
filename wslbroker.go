@@ -475,7 +475,7 @@ func selectAccount(accounts []wslAccount, tenantID string) (wslAccount, *AuthErr
 // a Windows dialog in front of a user who may be looking at a terminal on
 // another display, so a caller who is genuinely signed out gets a clear error
 // naming the remedy instead.
-func (p *Provider) acquireWSLBroker(ctx context.Context, scope string) (cachedToken, error) {
+func (p *Provider) acquireWSLBroker(ctx context.Context, scope string, force bool) (cachedToken, error) {
 	env := p.wslEnvironmentOrDefault()
 
 	proxy, authErr := env.msalProxyPath(ctx)
@@ -508,6 +508,18 @@ func (p *Provider) acquireWSLBroker(ctx context.Context, scope string) (cachedTo
 		"redirectUri":       wslBrokerRedirectURI,
 		"requestedScopes":   []string{scope},
 		"username":          account.Username,
+	}
+	// A FORCED REFRESH MUST BE ONE AT THE BROKER, not only past msauth's cache.
+	// The broker returns its cached access token until about five minutes
+	// before expiry, so a plain re-ask gets the same aging token (EU Kusto 401s,
+	// 2026-12-31: a 338 s token served to a 25-minute job). Measured against the
+	// real broker: authParameters forceRefresh (bool or string), claims, and
+	// extraParameters are ignored; a claims request in decodedClaims mints, and
+	// the broker caches per claims, so the claim must change: the standard
+	// "issued after T" challenge with T = now. A plain ask carries no claims.
+	if force {
+		authParameters["decodedClaims"] = fmt.Sprintf(
+			`{"access_token":{"nbf":{"essential":true,"value":"%d"}}}`, p.now().Unix())
 	}
 	raw, authErr := env.callProxy(ctx, proxy, "acquireTokenSilently", map[string]any{
 		"account":        account.raw,
