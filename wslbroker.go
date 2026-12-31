@@ -342,9 +342,13 @@ func (e wslEnvironment) callProxy(ctx context.Context, proxy, method string, req
 				Message: fmt.Sprintf("the Windows MSAL proxy did not answer within %s", wslProxyTimeout),
 			}
 		}
+		// The proxy PROCESS failed (bach 2026-12-31: "exit status 1" twice in
+		// three hours, each time fine on the next call). That is machinery, not
+		// a refusal: a refusal comes back as a 200 with an error object, below.
 		return nil, &AuthError{
-			Code:    CodeWSLBrokerFailed,
-			Message: fmt.Sprintf("invoking the Windows MSAL proxy: %v", sanitizeDiagnostic(runErr.Error())),
+			Code:      CodeWSLBrokerFailed,
+			Message:   fmt.Sprintf("invoking the Windows MSAL proxy: %v", sanitizeDiagnostic(runErr.Error())),
+			transient: true,
 		}
 	}
 

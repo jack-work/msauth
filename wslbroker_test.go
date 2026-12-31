@@ -661,3 +661,85 @@ func TestPartialFailureKeepsThePayload(t *testing.T) {
 		t.Fatalf("accounts=%+v", accounts)
 	}
 }
+
+// TestWSLBrokerRetriesOnlyMachineryFailures: bach 2026-12-31, the Windows MSAL
+// proxy failed to RUN ("exit status 1") twice in three hours and each time the
+// next call worked. A proxy-process failure is retried (bounded); a refusal is not.
+func TestWSLBrokerRetriesOnlyMachineryFailures(t *testing.T) {
+	transient := &AuthError{Code: CodeWSLBrokerFailed, Message: "invoking the Windows MSAL proxy: exit status 1", transient: true}
+	refusal := &AuthError{Code: CodeWSLBrokerFailed, Message: "the Windows broker refused the request"}
+	newProvider := func(errs ...error) (*Provider, *int, *[]time.Duration) {
+		calls, slept := 0, []time.Duration{}
+		p := &Provider{ClientID: "c", TenantID: testTenant}
+		p.defaults()
+		p.goos = "linux"
+		p.wslEnv = wslEnvironment{
+			goos:     "linux",
+			readFile: func(string) ([]byte, error) { return []byte("6.6.87.2-microsoft-standard-WSL2"), nil },
+			lookPath: func(n string) (string, error) { return "/bin/" + n, nil },
+			run:      func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("unused") },
+		}
+		p.wsl = func(context.Context, string) (cachedToken, error) {
+			calls++
+			if calls <= len(errs) {
+				return cachedToken{}, errs[calls-1]
+			}
+			return cachedToken{AccessToken: "t", ExpiresAt: time.Now().Add(time.Hour), Source: sourceWSLBroker}, nil
+		}
+		p.azure = func(context.Context, string) (cachedToken, error) {
+			return cachedToken{}, errors.New("azure cli unavailable")
+		}
+		p.sleep = func(_ context.Context, d time.Duration) bool { slept = append(slept, d); return true }
+		p.load = func(string) map[string]cachedToken { return map[string]cachedToken{} }
+		p.save = func(string, map[string]cachedToken) error { return nil }
+		return p, &calls, &slept
+	}
+
+	t.Run("two process failures then a token", func(t *testing.T) {
+		p, calls, slept := newProvider(transient, transient)
+		result, err := p.Acquire(context.Background(), TokenRequest{Scope: "s", Policy: PolicyWAMOnly})
+		if err != nil || result.Source != sourceWSLBroker || *calls != 3 {
+			t.Fatalf("err=%v source=%q calls=%d", err, result.Source, *calls)
+		}
+		if len(result.Degraded) != 2 || result.Degraded[0].Source != sourceWSLBroker {
+			t.Errorf("degraded %+v, want the two failed broker tries", result.Degraded)
+		}
+		if len(*slept) != 2 || (*slept)[0] != wslBrokerBackoff || (*slept)[1] != 2*wslBrokerBackoff {
+			t.Errorf("slept %v", *slept)
+		}
+	})
+
+	t.Run("a dead proxy stops at the bound", func(t *testing.T) {
+		p, calls, _ := newProvider(transient, transient, transient, transient)
+		_, err := p.Acquire(context.Background(), TokenRequest{Scope: "s", Policy: PolicyWAMOnly})
+		var authErr *AuthError
+		if !errors.As(err, &authErr) || *calls != wslBrokerTries || len(authErr.Attempts) != wslBrokerTries {
+			t.Fatalf("err=%v calls=%d", err, *calls)
+		}
+	})
+
+	t.Run("a refusal is not retried", func(t *testing.T) {
+		p, calls, slept := newProvider(refusal)
+		if _, err := p.Acquire(context.Background(), TokenRequest{Scope: "s", Policy: PolicyWAMOnly}); err == nil || *calls != 1 || len(*slept) != 0 {
+			t.Fatalf("err=%v calls=%d slept=%v", err, *calls, *slept)
+		}
+	})
+
+	t.Run("an ended context stops the retries", func(t *testing.T) {
+		p, calls, _ := newProvider(transient, transient)
+		p.sleep = func(context.Context, time.Duration) bool { return false }
+		if _, err := p.Acquire(context.Background(), TokenRequest{Scope: "s", Policy: PolicyWAMOnly}); err == nil || *calls != 1 {
+			t.Fatalf("err=%v calls=%d", err, *calls)
+		}
+	})
+
+	t.Run("callProxy marks a process failure transient, a refusal not", func(t *testing.T) {
+		env := wslEnvironment{run: func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("exit status 1") }}
+		if _, authErr := env.callProxy(context.Background(), "/p", "m", map[string]any{}); authErr == nil || !isTransient(authErr) {
+			t.Fatalf("process failure: %v transient=%v", authErr, authErr != nil && authErr.transient)
+		}
+		if isTransient(refusal) {
+			t.Fatal("a refusal reads as transient")
+		}
+	})
+}

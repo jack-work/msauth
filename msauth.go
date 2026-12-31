@@ -60,8 +60,11 @@ type TokenResult struct {
 	Cached      bool      `json:"cached"`
 
 	// Degraded carries the attempts that FAILED before the one that succeeded.
-	// It is empty on the happy path and non-empty exactly when a fallback
-	// rescued the acquisition.
+	// It is empty on the happy path and non-empty exactly when a fallback or a
+	// retry of the same source rescued the acquisition. A retry of the WSL
+	// broker (wslBrokerTries) lists each failed try under that same source:
+	// the token is then the broker's own, equivalent to a first-try success,
+	// and the entries say only that the proxy needed another run.
 	//
 	// WHY A SUCCESSFUL ACQUISITION REPORTS FAILURES.
 	// Before this field, a broker failure followed by an Azure CLI success was
@@ -101,6 +104,8 @@ type Provider struct {
 	// PolicyWAMFirst and PolicyWAMOnly are satisfied by WAM on Windows and by
 	// this bridge under WSL.
 	wsl acquireFunc
+	// sleep waits between broker tries and reports false when ctx ended first.
+	sleep func(ctx context.Context, d time.Duration) bool
 	// wslEnv is the filesystem/process seam wslbroker.go uses. Zero value means
 	// "wire the real one"; tests substitute it so no test spawns a Windows
 	// binary, reaches a network, or touches a credential.
@@ -166,11 +171,21 @@ func (p *Provider) Acquire(ctx context.Context, request TokenRequest) (TokenResu
 			}
 			attempts = append(attempts, attemptFromError("wam", CodeWAMFailed, acquireErr))
 		case p.wslEnvironmentOrDefault().runningUnderWSL():
-			token, acquireErr := p.wsl(ctx, scope)
-			if acquireErr == nil {
-				return p.finish(resolved.namespace, scope, token, attempts)
+			// The Windows MSAL proxy is a separate process across WSL interop and
+			// it occasionally fails to run at all. Such a failure is retried a
+			// bounded number of times (wslBrokerTries, with wslBrokerBackoff
+			// between tries, never past ctx); a refusal is never retried. Every
+			// failed try is an Attempt, so the retries show in the error.
+			for try := 1; ; try++ {
+				token, acquireErr := p.wsl(ctx, scope)
+				if acquireErr == nil {
+					return p.finish(resolved.namespace, scope, token, attempts)
+				}
+				attempts = append(attempts, attemptFromError(sourceWSLBroker, CodeWSLBrokerFailed, acquireErr))
+				if try >= wslBrokerTries || !isTransient(acquireErr) || !p.sleep(ctx, wslBrokerBackoff*time.Duration(try)) {
+					break
+				}
 			}
-			attempts = append(attempts, attemptFromError(sourceWSLBroker, CodeWSLBrokerFailed, acquireErr))
 		default:
 			attempts = append(attempts, Attempt{
 				Source:  "wam",
@@ -275,6 +290,9 @@ func (p *Provider) defaults() {
 	}
 	if p.wsl == nil {
 		p.wsl = p.acquireWSLBroker
+	}
+	if p.sleep == nil {
+		p.sleep = sleepContext
 	}
 	if p.load == nil {
 		p.load = p.loadCache
@@ -483,4 +501,26 @@ func (p *Provider) saveCache(namespace string, tokens map[string]cachedToken) er
 		return err
 	}
 	return writeProtected(p.cachePath(namespace), data)
+}
+
+// wslBrokerTries bounds the calls to the Windows MSAL proxy per acquisition
+// when the proxy process fails (transient); wslBrokerBackoff grows linearly
+// between them (1 s, then 2 s), so a dead proxy costs at most 3 s plus the
+// tries themselves.
+const (
+	wslBrokerTries   = 3
+	wslBrokerBackoff = time.Second
+)
+
+// sleepContext waits d, or less when ctx ends first; it reports whether the
+// full wait happened.
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }

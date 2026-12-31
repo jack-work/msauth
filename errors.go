@@ -83,6 +83,18 @@ type AuthError struct {
 	Code     ErrorCode `json:"code"`
 	Message  string    `json:"message"`
 	Attempts []Attempt `json:"attempts,omitempty"`
+
+	// transient marks a failure of the MACHINERY, not a refusal: the broker
+	// process itself did not run to an answer. Only such a failure is retried
+	// (see wslBrokerTries). It is unexported and never serialized: callers
+	// see the same Code either way.
+	transient bool
+}
+
+// isTransient reports whether err is a machinery failure worth one more try.
+func isTransient(err error) bool {
+	var authErr *AuthError
+	return errors.As(err, &authErr) && authErr.transient
 }
 
 func (e *AuthError) Error() string {
